@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RSpeed 转速测量</string>
+
+    <string name="tab_motor">马达转速</string>
+    <string name="tab_car">玩具车车速</string>
+
+    <string name="start">开始测量</string>
+    <string name="stop">停止</string>
+    <string name="ok">确定</string>
+    <string name="cancel">取消</string>
+
+    <string name="mic_denied">未获得麦克风权限，无法测量</string>
+    <string name="cam_denied">未获得相机权限，无法测速</string>
+    <string name="opencv_fail">OpenCV 初始化失败</string>
+
+    <!-- 马达转速 -->
+    <string name="motor_freq_na">主频: --</string>
+    <string name="motor_freq_fmt">主频: %1$.1f Hz</string>
+    <string name="motor_rpm_na">转速: -- RPM</string>
+    <string name="motor_rpm_fmt">转速: %1$.0f RPM</string>
+    <string name="motor_listening">正在测量…请让马达靠近手机麦克风</string>
+    <string name="motor_pulses_label">每转脉冲数 N（RPM = 60 × 主频 ÷ N）</string>
+    <string name="motor_smooth">平滑显示</string>
+
+    <!-- 玩具车车速 -->
+    <string name="car_calibrate">① 校准距离</string>
+    <string name="car_lock">② 锁定测速</string>
+    <string name="car_stop_btn">停止</string>
+    <string name="car_cal_hint">用手指在画面中拖一条直线，标出地面上已知的一段距离（建议 1~2 米）</string>
+    <string name="car_pick_hint">点击玩具车，锁定跟踪目标</string>
+    <string name="car_need_cal">请先完成第①步：校准距离</string>
+    <string name="car_tracking">跟踪中…</string>
+    <string name="car_lost">目标丢失，请重新锁定</string>
+    <string name="car_stopped">已停止</string>
+    <string name="car_speed_na">-- m/s</string>
+    <string name="car_speed_fmt">%1$.2f m/s（%2$.1f km/h）</string>
+    <string name="car_cal_title">输入实际距离</string>
+    <string name="car_cal_msg">你标出的这条线，实际长度是多少米？</string>
+    <string name="car_cal_done">校准完成：%1$.1f 像素/米。点击②锁定玩具车开始测速</string>
+    <string name="car_cal_invalid">距离无效，请重新校准</string>
+</resources>

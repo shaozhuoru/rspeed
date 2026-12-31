@@ -1,0 +1,371 @@
+package com.shaozhuoru.rspeed.car
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.os.Bundle
+import android.text.InputType
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.Fragment
+import com.shaozhuoru.rspeed.R
+import org.opencv.android.OpenCVLoader
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.Rect
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * 玩具车车速估算：
+ *  1. 校准：在画面中拖一条线，对应该地面上已知的实际距离 → 得到 像素/米 比例；
+ *  2. 测速：点击玩具车锁定目标，用 OpenCV 模板匹配逐帧跟踪，
+ *     在约 0.8 秒滑动窗口内计算位移 → 像素速度 → 除以比例得到 m/s。
+ */
+class CarFragment : Fragment() {
+
+    private lateinit var surfaceView: CameraSurfaceView
+    private lateinit var tvStatus: TextView
+    private lateinit var tvSpeed: TextView
+
+    private val executor by lazy { Executors.newSingleThreadExecutor() }
+
+    // ---- 校准 ----
+    @Volatile private var scalePxPerM = 0.0
+    @Volatile private var calibrated = false
+
+    // ---- 跟踪状态（仅在 analyzer 线程访问）----
+    private var template: Mat? = null
+    private var lastCenter: DoubleArray? = null
+    private var tracking = false
+    private var lost = false
+    private val histT = ArrayList<Long>()
+    private val histX = ArrayList<Double>()
+    private val histY = ArrayList<Double>()
+
+    // ---- UI 线程 → analyzer 线程 ----
+    @Volatile private var pendingLock: DoubleArray? = null
+    @Volatile private var pendingStop = false
+
+    @Volatile private var smoothedMs = Double.NaN
+    private var lastUiFrame = 0L
+    private var lastUiSpeed = 0L
+
+    private val camPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startCamera() else tvStatus.text = getString(R.string.cam_denied)
+        }
+
+    override fun onCreateView(
+        inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
+    ): View = inflater.inflate(R.layout.fragment_car, container, false)
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        surfaceView = view.findViewById(R.id.cameraSurface)
+        tvStatus = view.findViewById(R.id.tvStatus)
+        tvSpeed = view.findViewById(R.id.tvSpeed)
+
+        surfaceView.onCalibrationLinePicked = { p1, p2 -> askDistance(p1, p2) }
+        surfaceView.onTargetPicked = { x, y -> pendingLock = doubleArrayOf(x, y) }
+
+        view.findViewById<Button>(R.id.btnCalibrate).setOnClickListener {
+            surfaceView.mode = CameraSurfaceView.Mode.CALIBRATE
+            tvStatus.text = getString(R.string.car_cal_hint)
+        }
+        view.findViewById<Button>(R.id.btnLock).setOnClickListener {
+            if (!calibrated) {
+                Toast.makeText(requireContext(), R.string.car_need_cal, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            surfaceView.mode = CameraSurfaceView.Mode.PICK
+            tvStatus.text = getString(R.string.car_pick_hint)
+        }
+        view.findViewById<Button>(R.id.btnStop).setOnClickListener {
+            pendingStop = true
+        }
+
+        if (!OpenCVLoader.initLocal()) {
+            Toast.makeText(requireContext(), R.string.opencv_fail, Toast.LENGTH_LONG).show()
+        }
+
+        if (hasCameraPermission()) startCamera() else camPermission.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(requireContext())
+        future.addListener({
+            val provider = try {
+                future.get()
+            } catch (e: Exception) {
+                return@addListener
+            }
+            val analysis = ImageAnalysis.Builder()
+                .setTargetResolution(android.util.Size(1280, 720))
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+            analysis.setAnalyzer(executor, ::analyze)
+            provider.unbindAll()
+            provider.bindToLifecycle(viewLifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+        }, ContextCompat.getMainExecutor(requireContext()))
+    }
+
+    // ---------------- 校准 ----------------
+
+    private fun askDistance(p1: DoubleArray, p2: DoubleArray) {
+        val pxLen = hypot(p2[0] - p1[0], p2[1] - p1[1])
+        val input = EditText(requireContext()).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText("1.0")
+            selectAll()
+        }
+        AlertDialog.Builder(requireContext())
+            .setTitle(R.string.car_cal_title)
+            .setMessage(R.string.car_cal_msg)
+            .setView(input)
+            .setPositiveButton(R.string.ok) { _, _ ->
+                val meters = input.text.toString().toDoubleOrNull()
+                if (meters != null && meters > 0.01 && pxLen > 0) {
+                    scalePxPerM = pxLen / meters
+                    calibrated = true
+                    surfaceView.commitCalibrationLine(p1, p2)
+                    surfaceView.mode = CameraSurfaceView.Mode.NORMAL
+                    tvStatus.text = getString(R.string.car_cal_done, scalePxPerM)
+                } else {
+                    Toast.makeText(requireContext(), R.string.car_cal_invalid, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    // ---------------- 图像分析 ----------------
+
+    private fun analyze(image: ImageProxy) {
+        var mat: Mat? = null
+        var gray: Mat? = null
+        try {
+            val w = image.width
+            val h = image.height
+            if (w <= 0 || h <= 0) return
+
+            val plane = image.planes[0]
+            val buf = plane.buffer
+            val rowStride = plane.rowStride
+            mat = Mat(h, w, CvType.CV_8UC4)
+            val rowBytes = ByteArray(rowStride)
+            for (r in 0 until h) {
+                buf.position(r * rowStride)
+                buf.get(rowBytes, 0, min(rowStride, w * 4))
+                mat!!.put(r, 0, rowBytes, 0, w * 4)
+            }
+
+            gray = Mat()
+            Imgproc.cvtColor(mat!!, gray!!, Imgproc.COLOR_RGBA2GRAY)
+
+            handlePending(gray!!, w, h)
+
+            if (tracking && template != null && lastCenter != null && !pendingStop) {
+                updateTracking(gray!!, w, h)
+            }
+
+            val now = System.currentTimeMillis()
+            if (now - lastUiFrame >= 100) {
+                lastUiFrame = now
+                publishFrame(mat!!, w, h)
+            }
+        } catch (_: Exception) {
+            // 单帧失败忽略，继续下一帧
+        } finally {
+            gray?.release()
+            mat?.release()
+            image.close()
+        }
+    }
+
+    private fun handlePending(gray: Mat, w: Int, h: Int) {
+        if (pendingStop) {
+            pendingStop = false
+            stopTrackingInternal()
+        }
+        val lock = pendingLock ?: return
+        pendingLock = null
+
+        releaseTemplate()
+        val side = (min(w, h) * 0.12).toInt().coerceIn(48, 200)
+        val x0 = (lock[0] - side / 2.0).toInt().coerceIn(0, max(0, w - side))
+        val y0 = (lock[1] - side / 2.0).toInt().coerceIn(0, max(0, h - side))
+        val roi = Mat(gray, Rect(x0, y0, side, side))
+        template = roi.clone()
+        roi.release()
+        lastCenter = doubleArrayOf(x0 + side / 2.0, y0 + side / 2.0)
+        tracking = true
+        lost = false
+        smoothedMs = Double.NaN
+        histT.clear(); histX.clear(); histY.clear()
+
+        surfaceView.post {
+            tvStatus.text = getString(R.string.car_tracking)
+            tvSpeed.text = getString(R.string.car_speed_na)
+        }
+    }
+
+    private fun stopTrackingInternal() {
+        tracking = false
+        releaseTemplate()
+        smoothedMs = Double.NaN
+        surfaceView.post {
+            surfaceView.clearTrackBox()
+            tvStatus.text = getString(R.string.car_stopped)
+            tvSpeed.text = getString(R.string.car_speed_na)
+        }
+    }
+
+    private fun releaseTemplate() {
+        template?.release()
+        template = null
+        lastCenter = null
+    }
+
+    private fun updateTracking(gray: Mat, w: Int, h: Int) {
+        val templ = template ?: return
+        val center = lastCenter ?: return
+        val tw = templ.cols().toInt()
+        val th = templ.rows().toInt()
+
+        val search = 150
+        val x0 = (center[0] - tw / 2.0 - search).toInt().coerceIn(0, max(0, w - 1))
+        val y0 = (center[1] - th / 2.0 - search).toInt().coerceIn(0, max(0, h - 1))
+        val x1 = (center[0] + tw / 2.0 + search).toInt().coerceIn(x0 + tw, w)
+        val y1 = (center[1] + th / 2.0 + search).toInt().coerceIn(y0 + th, h)
+        val rw = x1 - x0
+        val rh = y1 - y0
+        if (rw <= tw || rh <= th) {
+            markLost()
+            return
+        }
+
+        val searchMat = Mat(gray, Rect(x0, y0, rw, rh))
+        val result = Mat()
+        Imgproc.matchTemplate(searchMat, templ, result, Imgproc.TM_CCOEFF_NORMED)
+        searchMat.release()
+
+        val res64 = Mat()
+        result.convertTo(res64, CvType.CV_64F)
+        result.release()
+        val rows = res64.rows().toInt()
+        val cols = res64.cols().toInt()
+        val data = DoubleArray(rows * cols)
+        res64.get(0, 0, data)
+        res64.release()
+
+        var maxVal = -2.0
+        var mx = 0
+        var my = 0
+        var i = 0
+        for (yy in 0 until rows) {
+            for (xx in 0 until cols) {
+                val v = data[i++]
+                if (v > maxVal) {
+                    maxVal = v
+                    mx = xx
+                    my = yy
+                }
+            }
+        }
+
+        if (maxVal < 0.25) {
+            markLost()
+            return
+        }
+        if (lost) {
+            lost = false
+            surfaceView.post { tvStatus.text = getString(R.string.car_tracking) }
+        }
+
+        val nx = x0 + mx + tw / 2.0
+        val ny = y0 + my + th / 2.0
+        val t = System.currentTimeMillis()
+        histT.add(t); histX.add(nx); histY.add(ny)
+        while (histT.size > 2 && t - histT[0] > 800) {
+            histT.removeAt(0); histX.removeAt(0); histY.removeAt(0)
+        }
+        lastCenter = doubleArrayOf(nx, ny)
+        surfaceView.setTrackBox(nx.toFloat(), ny.toFloat(), tw.toFloat(), th.toFloat())
+
+        if (histT.size >= 2) {
+            val dt = (histT[histT.size - 1] - histT[0]) / 1000.0
+            if (dt >= 0.25) {
+                val dist = hypot(
+                    histX[histX.size - 1] - histX[0],
+                    histY[histY.size - 1] - histY[0]
+                )
+                val pxPerS = dist / dt
+                if (calibrated && scalePxPerM > 0) {
+                    val ms = pxPerS / scalePxPerM
+                    smoothedMs = if (smoothedMs.isNaN()) ms else 0.6 * smoothedMs + 0.4 * ms
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiSpeed >= 200) {
+                        lastUiSpeed = now
+                        val v = smoothedMs
+                        surfaceView.post {
+                            tvSpeed.text = getString(R.string.car_speed_fmt, v, v * 3.6)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun markLost() {
+        if (!lost) {
+            lost = true
+            surfaceView.post { tvStatus.text = getString(R.string.car_lost) }
+        }
+    }
+
+    /** 把 RGBA Mat 缩小后转成 Bitmap 显示（BGRA 字节序与 Bitmap ARGB_8888 内存布局一致）。 */
+    private fun publishFrame(mat: Mat, w: Int, h: Int) {
+        val sw = 640
+        val sh = (sw.toDouble() * h / w).toInt()
+        val small = Mat()
+        Imgproc.resize(mat, small, Size(sw.toDouble(), sh.toDouble()))
+        val bgra = Mat()
+        Imgproc.cvtColor(small, bgra, Imgproc.COLOR_RGBA2BGRA)
+        val bytes = ByteArray(sw * sh * 4)
+        bgra.get(0, 0, bytes)
+        small.release()
+        bgra.release()
+
+        val bmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+        surfaceView.updateFrame(bmp, w, h)
+    }
+
+    override fun onDestroyView() {
+        pendingStop = true
+        if (::executor.isInitialized) executor.shutdownNow()
+        super.onDestroyView()
+    }
+}
