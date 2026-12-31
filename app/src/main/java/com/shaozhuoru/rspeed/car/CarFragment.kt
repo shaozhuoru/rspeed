@@ -3,7 +3,6 @@ package com.shaozhuoru.rspeed.car
 import android.Manifest
 import android.app.AlertDialog
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.os.Bundle
 import android.text.InputType
 import android.view.LayoutInflater
@@ -20,14 +19,14 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
+import com.shaozhuoru.rspeed.FrameConverter
 import com.shaozhuoru.rspeed.R
 import org.opencv.android.OpenCVLoader
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Rect
-import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
-import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.hypot
@@ -39,6 +38,8 @@ import kotlin.math.min
  *  1. 校准：在画面中拖一条线，对应该地面上已知的实际距离 → 得到 像素/米 比例；
  *  2. 测速：点击玩具车锁定目标，用 OpenCV 模板匹配逐帧跟踪，
  *     在约 0.8 秒滑动窗口内计算位移 → 像素速度 → 除以比例得到 m/s。
+ *
+ * 相机在 onResume 绑定、onPause 解绑（同一时刻只有一个页面占用摄像头）。
  */
 class CarFragment : Fragment() {
 
@@ -47,6 +48,8 @@ class CarFragment : Fragment() {
     private lateinit var tvSpeed: TextView
 
     private var executor: ExecutorService? = null
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var analysis: ImageAnalysis? = null
 
     // ---- 校准 ----
     @Volatile private var scalePxPerM = 0.0
@@ -71,7 +74,13 @@ class CarFragment : Fragment() {
 
     private val camPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) startCamera() else tvStatus.text = getString(R.string.cam_denied)
+            if (granted) {
+                if (viewLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    bindCamera()
+                }
+            } else {
+                tvStatus.text = getString(R.string.cam_denied)
+            }
         }
 
     override fun onCreateView(
@@ -107,14 +116,34 @@ class CarFragment : Fragment() {
         }
 
         executor = Executors.newSingleThreadExecutor()
-        if (hasCameraPermission()) startCamera() else camPermission.launch(Manifest.permission.CAMERA)
+        analysis = ImageAnalysis.Builder()
+            .setTargetResolution(android.util.Size(1280, 720))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .build()
+        analysis!!.setAnalyzer(executor!!, ::analyze)
+
+        if (!hasCameraPermission()) {
+            camPermission.launch(Manifest.permission.CAMERA)
+        }
+        // 有权限时由 onResume 负责绑定相机
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasCameraPermission() && analysis != null) bindCamera()
+    }
+
+    override fun onPause() {
+        cameraProvider?.unbind(viewLifecycleOwner)
+        super.onPause()
     }
 
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
 
-    private fun startCamera() {
+    private fun bindCamera() {
         val future = ProcessCameraProvider.getInstance(requireContext())
         future.addListener({
             val provider = try {
@@ -122,15 +151,10 @@ class CarFragment : Fragment() {
             } catch (e: Exception) {
                 return@addListener
             }
-            val ex = executor ?: return@addListener
-            val analysis = ImageAnalysis.Builder()
-                .setTargetResolution(android.util.Size(1280, 720))
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .build()
-            analysis.setAnalyzer(ex, ::analyze)
+            cameraProvider = provider
+            val a = analysis ?: return@addListener
             provider.unbindAll()
-            provider.bindToLifecycle(viewLifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+            provider.bindToLifecycle(viewLifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, a)
         }, ContextCompat.getMainExecutor(requireContext()))
     }
 
@@ -173,19 +197,8 @@ class CarFragment : Fragment() {
             val h = image.height
             if (w <= 0 || h <= 0) return
 
-            val plane = image.planes[0]
-            val buf = plane.buffer
-            val rowStride = plane.rowStride
-            mat = Mat(h, w, CvType.CV_8UC4)
-            val rowBytes = ByteArray(rowStride)
-            for (r in 0 until h) {
-                buf.position(r * rowStride)
-                buf.get(rowBytes, 0, min(rowStride, w * 4))
-                mat!!.put(r, 0, rowBytes, 0, w * 4)
-            }
-
-            gray = Mat()
-            Imgproc.cvtColor(mat!!, gray!!, Imgproc.COLOR_RGBA2GRAY)
+            mat = FrameConverter.toRgbaMat(image)
+            gray = FrameConverter.toGray(mat!!)
 
             handlePending(gray!!, w, h)
 
@@ -196,7 +209,8 @@ class CarFragment : Fragment() {
             val now = System.currentTimeMillis()
             if (now - lastUiFrame >= 100) {
                 lastUiFrame = now
-                publishFrame(mat!!, w, h)
+                val bmp = FrameConverter.toDisplayBitmap(mat!!, w, h)
+                surfaceView.updateFrame(bmp, w, h)
             }
         } catch (_: Exception) {
             // 单帧失败忽略，继续下一帧
@@ -348,28 +362,18 @@ class CarFragment : Fragment() {
         }
     }
 
-    /** 把 RGBA Mat 缩小后转成 Bitmap 显示（BGRA 字节序与 Bitmap ARGB_8888 内存布局一致）。 */
-    private fun publishFrame(mat: Mat, w: Int, h: Int) {
-        val sw = 640
-        val sh = (sw.toDouble() * h / w).toInt()
-        val small = Mat()
-        Imgproc.resize(mat, small, Size(sw.toDouble(), sh.toDouble()))
-        val bgra = Mat()
-        Imgproc.cvtColor(small, bgra, Imgproc.COLOR_RGBA2BGRA)
-        val bytes = ByteArray(sw * sh * 4)
-        bgra.get(0, 0, bytes)
-        small.release()
-        bgra.release()
-
-        val bmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
-        surfaceView.updateFrame(bmp, w, h)
-    }
-
     override fun onDestroyView() {
         pendingStop = true
-        executor?.shutdownNow()
+        val ex = executor
         executor = null
+        if (ex != null) {
+            // 先排队释放任务（等当前帧处理完），再关闭线程池，避免释放仍被使用的 Mat
+            ex.execute {
+                template?.release()
+                template = null
+            }
+            ex.shutdown()
+        }
         super.onDestroyView()
     }
 }

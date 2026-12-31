@@ -4,6 +4,7 @@
 
     <string name="tab_motor">马达转速</string>
     <string name="tab_car">玩具车车速</string>
+    <string name="tab_lap">跑圈计时</string>
 
     <string name="start">开始测量</string>
     <string name="stop">停止</string>
@@ -39,4 +40,25 @@
     <string name="car_cal_msg">你标出的这条线，实际长度是多少米？</string>
     <string name="car_cal_done">校准完成：%1$.1f 像素/米。点击②锁定玩具车开始测速</string>
     <string name="car_cal_invalid">距离无效，请重新校准</string>
+
+    <!-- 跑圈计时 -->
+    <string name="lap_line_btn">① 设检测线</string>
+    <string name="lap_start">开始计时</string>
+    <string name="lap_pause">暂停</string>
+    <string name="lap_resume">继续</string>
+    <string name="lap_reset">重置</string>
+    <string name="lap_line_hint">在画面中画一条直线，作为车辆越过的检测线（建议垂直于行驶方向）</string>
+    <string name="lap_line_set">检测线已设置，点击“开始计时”</string>
+    <string name="lap_need_line">请先设置检测线</string>
+    <string name="lap_pause_first">请先暂停计时再修改检测线</string>
+    <string name="lap_waiting">等待车辆第一次过线…</string>
+    <string name="lap_first_cross">第 1 圈开始，计时中</string>
+    <string name="lap_current_fmt">第 %1$d 圈  %2$s</string>
+    <string name="lap_total_fmt">累计 %1$s（已完成 %2$d 圈）</string>
+    <string name="lap_total_zero">累计 --</string>
+    <string name="lap_item_fmt">第 %1$d 圈：%2$.3f 秒</string>
+    <string name="lap_done_fmt">🏁 已完成 %1$d 圈！</string>
+    <string name="lap_paused">已暂停</string>
+    <string name="lap_timing">计时中…</string>
+    <string name="lap_reset_done">已重置，请设置检测线后重新开始</string>
 </resources>
