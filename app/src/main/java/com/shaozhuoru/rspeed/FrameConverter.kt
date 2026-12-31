@@ -2,11 +2,13 @@ package com.shaozhuoru.rspeed
 
 import android.graphics.Bitmap
 import androidx.camera.core.ImageProxy
+import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.nio.ByteBuffer
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -40,12 +42,30 @@ object FrameConverter {
     }
 
     /**
-     * 缩小到宽 640 并转为显示用 Bitmap。
+     * 按 rotationDegrees（ImageInfo 给出的"顺时针旋转到目标方向"角度）旋转 RGBA Mat。
+     * src 会被释放，返回新的 Mat（角度为 0/非法值时原样返回 src）。
+     */
+    fun rotateRgba(rgba: Mat, rotationDegrees: Int): Mat {
+        val code = when (rotationDegrees) {
+            90 -> Core.ROTATE_90_CLOCKWISE
+            180 -> Core.ROTATE_180
+            270 -> Core.ROTATE_90_COUNTERCLOCKWISE
+            else -> return rgba
+        }
+        val dst = Mat()
+        Core.rotate(rgba, dst, code)
+        rgba.release()
+        return dst
+    }
+
+    /**
+     * 最长边缩到 640 并转为显示用 Bitmap。
      * BGRA 字节序与 Bitmap ARGB_8888 的小端内存布局一致，可直接 copyPixelsFromBuffer。
      */
     fun toDisplayBitmap(rgba: Mat, w: Int, h: Int): Bitmap {
-        val sw = 640
-        val sh = (sw.toDouble() * h / w).toInt()
+        val scale = 640.0 / maxOf(w, h)
+        val sw = max(1, (w * scale).toInt())
+        val sh = max(1, (h * scale).toInt())
         val small = Mat()
         Imgproc.resize(rgba, small, Size(sw.toDouble(), sh.toDouble()))
         val bgra = Mat()

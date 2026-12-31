@@ -131,7 +131,12 @@ class CarFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
-        if (hasCameraPermission() && analysis != null) bindCamera()
+        val a = analysis
+        if (a != null) {
+            // 让 rotationDegrees 对应设备实际朝向，帧才能被旋转成正向画面
+            a.setTargetRotation(requireView().display.rotation)
+            if (hasCameraPermission()) bindCamera()
+        }
     }
 
     override fun onPause() {
@@ -194,12 +199,16 @@ class CarFragment : Fragment() {
         var mat: Mat? = null
         var gray: Mat? = null
         try {
-            val w = image.width
-            val h = image.height
+            // ImageAnalysis 输出为传感器方向，按 rotationDegrees 顺时针旋转到屏幕方向，
+            // 之后显示、画线、跟踪都在同一（正向）坐标系中
+            mat = FrameConverter.rotateRgba(
+                FrameConverter.toRgbaMat(image), image.imageInfo.rotationDegrees
+            )
+            val w = mat.cols()
+            val h = mat.rows()
             if (w <= 0 || h <= 0) return
 
-            mat = FrameConverter.toRgbaMat(image)
-            gray = FrameConverter.toGray(mat!!)
+            gray = FrameConverter.toGray(mat)
 
             handlePending(gray!!, w, h)
 

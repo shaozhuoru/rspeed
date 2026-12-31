@@ -49,7 +49,7 @@ class LapFragment : Fragment() {
     companion object {
         const val MAX_LAPS = 99
         const val MIN_POINTS = 40          // 检测线内最少运动像素数
-        const val DEADZONE_PX = 25.0       // 死区宽度（相对线长的比例）
+        const val HYST_PX = 15.0           // 迟滞带：质心距检测线垂直距离超过它才判定侧向（像素）
         const val DEBOUNCE_MS = 600L       // 两次越线最小间隔
         const val STRIP_WIDTH_PX = 60      // 检测线两侧遮罩带宽（像素）
         const val DIFF_THRESHOLD = 30.0    // 帧差二值化阈值
@@ -81,6 +81,7 @@ class LapFragment : Fragment() {
 
     @Volatile private var resetAll = false
     @Volatile private var resetPrev = false
+    @Volatile private var resetGray = false   // 仅重置上一帧灰度（暂停恢复时用，保留 lastSide）
 
     // ---- analyzer 线程独占状态 ----
     private val lapsMs = ArrayList<Long>()
@@ -167,7 +168,12 @@ class LapFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         ticker.postDelayed(tickerTask, 100)
-        if (hasCameraPermission() && analysis != null) bindCamera()
+        val a = analysis
+        if (a != null) {
+            // 让 rotationDegrees 对应设备实际朝向，帧才能被旋转成正向画面
+            a.setTargetRotation(requireView().display.rotation)
+            if (hasCameraPermission()) bindCamera()
+        }
     }
 
     override fun onPause() {
@@ -221,10 +227,12 @@ class LapFragment : Fragment() {
             finished = false
             tvLapList.text = ""
         } else {
-            // 恢复：把暂停时长平移到计时基准上，保持已用时间连续
+            // 恢复：把暂停时长平移到计时基准上，保持已用时间连续；
+            // 暂停期间 prevGray 已过期，重置之，避免第一帧全画面误判为运动
             val delta = System.currentTimeMillis() - pausedAt
             t0 += delta
             lastCrossT += delta
+            resetGray = true
         }
         armed = true
         btnStartPause.text = getString(R.string.lap_pause)
@@ -250,12 +258,16 @@ class LapFragment : Fragment() {
         var mat: Mat? = null
         var gray: Mat? = null
         try {
-            val w = image.width
-            val h = image.height
+            // ImageAnalysis 输出为传感器方向，按 rotationDegrees 顺时针旋转到屏幕方向，
+            // 之后显示、画线、检测都在同一（正向）坐标系中
+            mat = FrameConverter.rotateRgba(
+                FrameConverter.toRgbaMat(image), image.imageInfo.rotationDegrees
+            )
+            val w = mat.cols()
+            val h = mat.rows()
             if (w <= 0 || h <= 0) return
 
-            mat = FrameConverter.toRgbaMat(image)
-            gray = FrameConverter.toGray(mat!!)
+            gray = FrameConverter.toGray(mat)
 
             handleResets()
             ensureMask(w, h)
@@ -291,6 +303,11 @@ class LapFragment : Fragment() {
             prevGray?.release()
             prevGray = null
             lastSide = 0
+        }
+        if (resetGray) {
+            resetGray = false
+            prevGray?.release()
+            prevGray = null
         }
     }
 
@@ -356,27 +373,26 @@ class LapFragment : Fragment() {
         val len = hypot(dx, dy)
         if (len <= 0) return
 
-        // 点到线的有符号距离（二维叉积）
+        // 质心到线的有符号垂直距离（二维叉积 / 线长），单位：像素
         val cross = dx * (cy - y1) - dy * (cx - x1)
         val perp = abs(cross) / len
-        val dead = DEADZONE_PX * len
         val side = when {
-            perp < dead -> 0
+            perp < HYST_PX -> 0   // 迟滞带内：不判定侧向
             cross > 0 -> 1
             else -> -1
         }
 
         if (side == 0) {
-            // 车在线带内：重置侧向，避免残留状态造成误判
-            lastSide = 0
+            // 质心在线附近迟滞带内：保持上次侧向，防止抖动误翻转
             return
         }
         if (lastSide == 0) {
-            // 首次获得侧向：不算越线
+            // 首次获得明确侧向：仅武装（布防），不计越线
             lastSide = side
             return
         }
         if (side != lastSide) {
+            // 侧向翻转且明显越过迟滞带 = 一次越线
             val t = System.currentTimeMillis()
             if (t - lastCrossT >= DEBOUNCE_MS) {
                 onCrossing(t)
