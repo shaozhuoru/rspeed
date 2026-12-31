@@ -144,103 +144,128 @@ class MotorFragment : Fragment() {
         tvStatus.text = ""
     }
 
-    /** 依次尝试的采样率：部分老设备/定制系统不支持 16 kHz */
-    private val rateCandidates = intArrayOf(16000, 48000, 44100, 8000)
+    /**
+     * 音频采集方案梯队：不同 ROM/设备的音频管线可能对特定 AudioSource 或
+     * 读取模式存在缺陷（表现为初始化成功但始终收不到数据）。逐一尝试，
+     * 任一方案在超时前收到数据即进入正常采集；全部失败则给出排查提示。
+     */
+    private class Strategy(
+        val source: Int,
+        val rate: Int,
+        val blocking: Boolean,
+        val label: String
+    )
 
-    /** 依次尝试采样率创建 AudioRecord，成功返回 (实例, 采样率) */
-    private fun createRecord(): Pair<AudioRecord, Int>? {
-        for (r in rateCandidates) {
-            val minBuf = AudioRecord.getMinBufferSize(
-                r, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+    private val strategies = listOf(
+        Strategy(MediaRecorder.AudioSource.MIC, 16000, false, "MIC 16k"),
+        Strategy(MediaRecorder.AudioSource.MIC, 48000, false, "MIC 48k"),
+        Strategy(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, false, "VOICE_RECOGNITION 16k"),
+        Strategy(MediaRecorder.AudioSource.UNPROCESSED, 16000, false, "UNPROCESSED 16k"),
+        Strategy(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, false, "VOICE_COMMUNICATION 16k"),
+        Strategy(MediaRecorder.AudioSource.CAMCORDER, 16000, false, "CAMCORDER 16k"),
+        Strategy(MediaRecorder.AudioSource.DEFAULT, 48000, false, "DEFAULT 48k"),
+        Strategy(MediaRecorder.AudioSource.MIC, 16000, true, "MIC 16k 阻塞")
+    )
+
+    private fun createRecord(st: Strategy): AudioRecord? {
+        val minBuf = AudioRecord.getMinBufferSize(
+            st.rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) return null
+        val a = try {
+            AudioRecord(
+                st.source, st.rate,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf * 2, FFT_SIZE * 2)
             )
-            if (minBuf <= 0) continue
-            val a = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC, r,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf * 2, FFT_SIZE * 2)
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "AudioRecord($r) create failed", e)
-                null
-            }
-            if (a != null && a.state == AudioRecord.STATE_INITIALIZED) return a to r
-            a?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioRecord(${st.label}) create failed", e)
+            return null
         }
-        return null
+        if (a.state != AudioRecord.STATE_INITIALIZED) {
+            a.release()
+            return null
+        }
+        return a
     }
 
     private fun runLoop() {
-        val created = createRecord()
-        if (created == null) {
-            postStatus("此设备不支持音频采集（所有采样率初始化失败）")
-            return
+        for ((i, st) in strategies.withIndex()) {
+            if (!running) return
+            postStatus("正在尝试音频采集方案 ${i + 1}/${strategies.size}：${st.label}")
+            val rec = createRecord(st) ?: continue
+            val finished = collectWith(rec, st)
+            runCatching { rec.stop() }
+            rec.release()
+            Log.i(TAG, "audio strategy ${st.label} finished, finished=$finished, running=$running")
+            if (finished || !running) return
         }
-        var rec = created.first
-        var rate = created.second
-        Log.i(TAG, "audio started: rate=$rate")
+        postStatus("已尝试 ${strategies.size} 种音频采集方案均收不到数据。请在系统设置中确认本应用的麦克风权限与隐私开关（Android 12+：设置→隐私→麦克风访问），并用其他录音应用对比测试")
+    }
 
+    /**
+     * 用指定方案采集并做 FFT 分析。
+     * 返回 true：正常结束（用户停止或读取错误）；
+     * 返回 false：该方案超时收不到任何数据，应放弃并尝试下一方案。
+     */
+    private fun collectWith(rec: AudioRecord, st: Strategy): Boolean {
         val samples = ShortArray(FFT_SIZE)
         val re = DoubleArray(FFT_SIZE)
         val im = DoubleArray(FFT_SIZE)
         val window = DoubleArray(FFT_SIZE) {
             0.5 - 0.5 * cos(2.0 * Math.PI * it / (FFT_SIZE - 1))
         }
-
-        var zeroSince = System.currentTimeMillis()  // 最近一次收到数据的时间
-        var blocking = false                        // 非阻塞读取长期无数据时切换为阻塞读取
-        var recreated = false
-
         try {
             rec.startRecording()
-            while (running) {
-                var read = 0
-                var readError = 0
-                while (read < FFT_SIZE && running) {
-                    val n = if (blocking) {
-                        rec.read(samples, read, FFT_SIZE - read)
-                    } else {
-                        // 非阻塞读取：避免 read() 无限期卡死导致界面无任何反应
-                        rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
-                    }
-                    if (n > 0) {
-                        read += n
-                        lastDataMs = System.currentTimeMillis()
-                        zeroSince = lastDataMs
-                    } else if (n < 0) {
-                        readError = n
-                        break
-                    } else {
-                        // 部分设备对 READ_NON_BLOCKING 支持有缺陷（永远返回 0）：
-                        // 持续 1.2 秒无数据则重建实例并改用阻塞读取兜底
-                        if (!blocking && !recreated &&
-                            System.currentTimeMillis() - zeroSince > 1200
-                        ) {
-                            val again = createRecord()
-                            if (again != null) {
-                                runCatching { rec.stop() }
-                                rec.release()
-                                rec = again.first
-                                rate = again.second
-                                rec.startRecording()
-                                blocking = true
-                                recreated = true
-                                zeroSince = System.currentTimeMillis()
-                                Log.i(TAG, "non-blocking read starved; switched to blocking, rate=$rate")
-                            }
-                        }
-                        try {
-                            Thread.sleep(10)
-                        } catch (_: InterruptedException) {
-                        }
-                    }
+        } catch (e: Exception) {
+            Log.w(TAG, "startRecording(${st.label}) failed", e)
+            return false
+        }
+        Log.i(TAG, "audio started: ${st.label}")
+
+        var gotData = false
+        val t0 = System.currentTimeMillis()
+        while (running) {
+            var read = 0
+            var readError = 0
+            while (read < FFT_SIZE && running) {
+                val n = if (st.blocking) {
+                    rec.read(samples, read, FFT_SIZE - read)
+                } else {
+                    // 非阻塞读取：避免 read() 无限期卡死
+                    rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
                 }
-                if (readError < 0) {
-                    Log.w(TAG, "audio read error: $readError")
-                    postStatus("音频读取失败（错误码 $readError），已停止")
+                if (n > 0) {
+                    read += n
+                    lastDataMs = System.currentTimeMillis()
+                    if (!gotData) {
+                        gotData = true
+                        Log.i(TAG, "audio data flowing via ${st.label}")
+                    }
+                } else if (n < 0) {
+                    readError = n
                     break
+                } else {
+                    // 非阻塞方案迟迟无数据 → 放弃该方案，梯队继续下一个
+                    if (!st.blocking && !gotData &&
+                        System.currentTimeMillis() - t0 > NO_DATA_TIMEOUT_MS
+                    ) {
+                        Log.w(TAG, "no data via ${st.label} in ${NO_DATA_TIMEOUT_MS}ms")
+                        return false
+                    }
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                    }
                 }
-                if (!running || read < FFT_SIZE) break
+            }
+            if (readError < 0) {
+                Log.w(TAG, "audio read error: $readError")
+                postStatus("音频读取失败（错误码 $readError），已停止")
+                return true
+            }
+            if (!running) return true
+            if (read < FFT_SIZE) continue
 
                 // 输入电平（RMS，满幅 32768）
                 var sumSq = 0.0
@@ -267,7 +292,7 @@ class MotorFragment : Fragment() {
                 }
 
                 // 静音门限：纯噪声/底噪不参与基频估计，避免显示乱跳的 RPM
-                val freq = if (rms < 30.0) null else estimateFundamental(mags, rate)
+                val freq = if (rms < 30.0) null else estimateFundamental(mags, st.rate)
                 val rpm = if (freq != null && freq > 0) 60.0 * freq / pulsesPerRev else null
                 val displayRpm = rpm?.let { r ->
                     if (!smoothEnabled) {
@@ -282,24 +307,22 @@ class MotorFragment : Fragment() {
 
                 val f = freq
                 val d = displayRpm
-                val rateHz = rate
+                val rateHz = st.rate
+                val tag = if (st === strategies[0]) "" else "［${st.label}］"
                 spectrumView.post {
                     spectrumView.magnitudes = mags
                     spectrumView.sampleRate = rateHz
                     spectrumView.peakFreqHz = f ?: 0.0
                     spectrumView.invalidate()
-                    tvStatus.text = "正在测量… 电平：$level（RMS ${rms.toInt()}，$rateHz Hz）"
+                    tvStatus.text = "正在测量…$tag 电平：$level（RMS ${rms.toInt()}，$rateHz Hz）"
                     tvFreq.text = if (f != null)
                         getString(R.string.motor_freq_fmt, f) else getString(R.string.motor_freq_na)
                     tvRpm.text = if (d != null)
                         getString(R.string.motor_rpm_fmt, d) else getString(R.string.motor_rpm_na)
                 }
             }
-        } finally {
-            runCatching { rec.stop() }
-            rec.release()
-            Log.i(TAG, "audio loop exited, running=$running")
-        }
+        Log.i(TAG, "audio loop exited: ${st.label}, running=$running")
+        return true
     }
 
     private fun postStatus(s: String) {
@@ -373,5 +396,6 @@ class MotorFragment : Fragment() {
         const val FFT_SIZE = 4096
         const val MIN_FREQ_HZ = 80.0
         const val MAX_FREQ_HZ = 6000.0
+        const val NO_DATA_TIMEOUT_MS = 3000L
     }
 }
