@@ -63,6 +63,10 @@ class CarFragment : Fragment() {
     private val histT = ArrayList<Long>()
     private val histX = ArrayList<Double>()
     private val histY = ArrayList<Double>()
+    private var velX = 0.0          // 目标速度估计（像素/秒，EMA），用于自适应搜索窗与丢失外推
+    private var velY = 0.0
+    private var missCount = 0       // 连续匹配失败帧数
+    private var lastGoodT = 0L      // 最近一次匹配成功时刻
 
     // ---- UI 线程 → analyzer 线程 ----
     @Volatile private var pendingLock: DoubleArray? = null
@@ -251,6 +255,9 @@ class CarFragment : Fragment() {
         lost = false
         smoothedMs = Double.NaN
         histT.clear(); histX.clear(); histY.clear()
+        velX = 0.0; velY = 0.0
+        missCount = 0
+        lastGoodT = System.currentTimeMillis()
 
         surfaceView.post {
             tvStatus.text = getString(R.string.car_tracking)
@@ -262,6 +269,8 @@ class CarFragment : Fragment() {
         tracking = false
         releaseTemplate()
         smoothedMs = Double.NaN
+        missCount = 0
+        velX = 0.0; velY = 0.0
         surfaceView.post {
             surfaceView.clearTrackBox()
             tvStatus.text = getString(R.string.car_stopped)
@@ -281,7 +290,9 @@ class CarFragment : Fragment() {
         val tw = templ.cols().toInt()
         val th = templ.rows().toInt()
 
-        val search = 150
+        // 搜索窗随目标速度自适应扩大：车越快，帧间位移越大
+        val speed = hypot(velX, velY)
+        val search = (150 + 0.25 * speed).toInt().coerceIn(150, 380)
         val x0 = (center[0] - tw / 2.0 - search).toInt().coerceIn(0, max(0, w - 1))
         val y0 = (center[1] - th / 2.0 - search).toInt().coerceIn(0, max(0, h - 1))
         val x1 = (center[0] + tw / 2.0 + search).toInt().coerceIn(x0 + tw, w)
@@ -322,10 +333,25 @@ class CarFragment : Fragment() {
             }
         }
 
-        if (maxVal < 0.25) {
-            markLost()
+        if (maxVal < TM_MIN_SCORE) {
+            missCount += 1
+            if (missCount > MISS_LIMIT) {
+                markLost()
+                return
+            }
+            // 快速移动/运动模糊导致的短暂匹配失败：按最近速度外推中心，
+            // 让搜索窗跟着车走，而不是停在原地等丢
+            val nowT = System.currentTimeMillis()
+            val dtPred = min((nowT - lastGoodT) / 1000.0, 0.25)
+            lastCenter = doubleArrayOf(
+                center[0] + velX * dtPred,
+                center[1] + velY * dtPred
+            )
+            lastGoodT = nowT
             return
         }
+        missCount = 0
+        lastGoodT = System.currentTimeMillis()
         if (lost) {
             lost = false
             surfaceView.post { tvStatus.text = getString(R.string.car_tracking) }
@@ -343,6 +369,13 @@ class CarFragment : Fragment() {
 
         if (histT.size >= 2) {
             val dt = (histT[histT.size - 1] - histT[0]) / 1000.0
+            if (dt >= 0.05) {
+                // 更新速度估计（EMA）：供自适应搜索窗与丢失外推使用
+                val vx = (histX[histX.size - 1] - histX[0]) / dt
+                val vy = (histY[histY.size - 1] - histY[0]) / dt
+                velX = if (velX == 0.0) vx else 0.5 * velX + 0.5 * vx
+                velY = if (velY == 0.0) vy else 0.5 * velY + 0.5 * vy
+            }
             if (dt >= 0.25) {
                 val dist = hypot(
                     histX[histX.size - 1] - histX[0],
@@ -385,5 +418,10 @@ class CarFragment : Fragment() {
             ex.shutdown()
         }
         super.onDestroyView()
+    }
+
+    companion object {
+        private const val TM_MIN_SCORE = 0.20  // 模板匹配阈值（降低以减少运动模糊导致的丢标）
+        private const val MISS_LIMIT = 8       // 容忍的连续匹配失败帧数，超出才判丢失
     }
 }

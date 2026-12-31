@@ -57,7 +57,7 @@
     <string name="lap_current_fmt">第 %1$d 圈  %2$s</string>
     <string name="lap_total_fmt">累计 %1$s（已完成 %2$d 圈）</string>
     <string name="lap_total_zero">累计 --</string>
-    <string name="lap_item_fmt">第 %1$d 圈：%2$.3f 秒</string>
+    <string name="lap_item_fmt">第 %1$d 圈：%2$.3f 秒（累计 %3$.3f 秒）</string>
     <string name="lap_done_fmt">🏁 已完成 %1$d 圈！</string>
     <string name="lap_paused">已暂停</string>
     <string name="lap_timing">计时中…</string>

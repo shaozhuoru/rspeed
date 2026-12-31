@@ -6,6 +6,8 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
@@ -42,6 +44,19 @@ class MotorFragment : Fragment() {
 
     @Volatile private var running = false
     private var worker: Thread? = null
+
+    /** 最近一次收到音频数据的时间；看门狗由 UI 线程驱动，读取卡住时也能提示 */
+    @Volatile private var lastDataMs = 0L
+
+    private val watchdog = Handler(Looper.getMainLooper())
+    private val watchdogTask = object : Runnable {
+        override fun run() {
+            if (running && System.currentTimeMillis() - lastDataMs > 3500) {
+                postStatus("3 秒以上未收到音频数据：请检查系统麦克风隐私开关，或其他应用是否占用麦克风")
+            }
+            watchdog.postDelayed(this, 3000)
+        }
+    }
 
     @Volatile private var pulsesPerRev = 2
     @Volatile private var smoothEnabled = true
@@ -103,6 +118,8 @@ class MotorFragment : Fragment() {
         if (running) return
         running = true
         smoothedRpm = Double.NaN
+        lastDataMs = System.currentTimeMillis()
+        watchdog.postDelayed(watchdogTask, 3000)
         btnStart.text = getString(R.string.stop)
         tvStatus.text = getString(R.string.motor_listening)
         val t = Thread({
@@ -120,6 +137,7 @@ class MotorFragment : Fragment() {
 
     private fun stopListening() {
         running = false
+        watchdog.removeCallbacks(watchdogTask)
         worker?.let { runCatching { it.join(1500) } }
         worker = null
         btnStart.text = getString(R.string.start)
@@ -129,9 +147,8 @@ class MotorFragment : Fragment() {
     /** 依次尝试的采样率：部分老设备/定制系统不支持 16 kHz */
     private val rateCandidates = intArrayOf(16000, 48000, 44100, 8000)
 
-    private fun runLoop() {
-        var rec: AudioRecord? = null
-        var rate = 0
+    /** 依次尝试采样率创建 AudioRecord，成功返回 (实例, 采样率) */
+    private fun createRecord(): Pair<AudioRecord, Int>? {
         for (r in rateCandidates) {
             val minBuf = AudioRecord.getMinBufferSize(
                 r, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
@@ -147,17 +164,20 @@ class MotorFragment : Fragment() {
                 Log.w(TAG, "AudioRecord($r) create failed", e)
                 null
             }
-            if (a != null && a.state == AudioRecord.STATE_INITIALIZED) {
-                rec = a
-                rate = r
-                break
-            }
+            if (a != null && a.state == AudioRecord.STATE_INITIALIZED) return a to r
             a?.release()
         }
-        if (rec == null) {
+        return null
+    }
+
+    private fun runLoop() {
+        val created = createRecord()
+        if (created == null) {
             postStatus("此设备不支持音频采集（所有采样率初始化失败）")
             return
         }
+        var rec = created.first
+        var rate = created.second
         Log.i(TAG, "audio started: rate=$rate")
 
         val samples = ShortArray(FFT_SIZE)
@@ -167,8 +187,9 @@ class MotorFragment : Fragment() {
             0.5 - 0.5 * cos(2.0 * Math.PI * it / (FFT_SIZE - 1))
         }
 
-        var lastDataMs = System.currentTimeMillis()
-        var noDataWarned = false
+        var zeroSince = System.currentTimeMillis()  // 最近一次收到数据的时间
+        var blocking = false                        // 非阻塞读取长期无数据时切换为阻塞读取
+        var recreated = false
 
         try {
             rec.startRecording()
@@ -176,21 +197,37 @@ class MotorFragment : Fragment() {
                 var read = 0
                 var readError = 0
                 while (read < FFT_SIZE && running) {
-                    // 非阻塞读取：避免 read() 无限期卡死导致界面无任何反应
-                    val n = rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
+                    val n = if (blocking) {
+                        rec.read(samples, read, FFT_SIZE - read)
+                    } else {
+                        // 非阻塞读取：避免 read() 无限期卡死导致界面无任何反应
+                        rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
+                    }
                     if (n > 0) {
                         read += n
                         lastDataMs = System.currentTimeMillis()
-                        noDataWarned = false
+                        zeroSince = lastDataMs
                     } else if (n < 0) {
                         readError = n
                         break
                     } else {
-                        // 暂无数据：稍等再试；超过 3 秒给出提示
-                        if (!noDataWarned && System.currentTimeMillis() - lastDataMs > 3000) {
-                            noDataWarned = true
-                            Log.w(TAG, "no audio data for 3s")
-                            postStatus("3 秒未收到音频数据：请检查系统麦克风隐私开关，或其他应用是否占用麦克风")
+                        // 部分设备对 READ_NON_BLOCKING 支持有缺陷（永远返回 0）：
+                        // 持续 1.2 秒无数据则重建实例并改用阻塞读取兜底
+                        if (!blocking && !recreated &&
+                            System.currentTimeMillis() - zeroSince > 1200
+                        ) {
+                            val again = createRecord()
+                            if (again != null) {
+                                runCatching { rec.stop() }
+                                rec.release()
+                                rec = again.first
+                                rate = again.second
+                                rec.startRecording()
+                                blocking = true
+                                recreated = true
+                                zeroSince = System.currentTimeMillis()
+                                Log.i(TAG, "non-blocking read starved; switched to blocking, rate=$rate")
+                            }
                         }
                         try {
                             Thread.sleep(10)
@@ -251,7 +288,7 @@ class MotorFragment : Fragment() {
                     spectrumView.sampleRate = rateHz
                     spectrumView.peakFreqHz = f ?: 0.0
                     spectrumView.invalidate()
-                    tvStatus.text = "正在测量… 输入电平：$level"
+                    tvStatus.text = "正在测量… 电平：$level（RMS ${rms.toInt()}，$rateHz Hz）"
                     tvFreq.text = if (f != null)
                         getString(R.string.motor_freq_fmt, f) else getString(R.string.motor_freq_na)
                     tvRpm.text = if (d != null)

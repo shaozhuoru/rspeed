@@ -425,10 +425,12 @@ class LapFragment : Fragment() {
             displayTotalMs = t - t0
         }
 
-        // 圈成绩列表文本（仅在 analyzer 线程构建，UI 只赋值）
+        // 圈成绩列表文本（仅在 analyzer 线程构建，UI 只赋值）；每行附累计用时
         val sb = StringBuilder()
+        var cumMs = 0L
         for ((i, v) in lapsMs.withIndex()) {
-            sb.append(getString(R.string.lap_item_fmt, i + 1, v / 1000.0)).append('\n')
+            cumMs += v
+            sb.append(getString(R.string.lap_item_fmt, i + 1, v / 1000.0, cumMs / 1000.0)).append('\n')
         }
         val listText = sb.toString().trimEnd()
         val fin = finished
