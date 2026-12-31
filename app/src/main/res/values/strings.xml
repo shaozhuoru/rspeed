@@ -5,6 +5,7 @@
     <string name="tab_motor">马达转速</string>
     <string name="tab_car">玩具车车速</string>
     <string name="tab_lap">跑圈计时</string>
+    <string name="tab_mag">马达磁力计</string>
 
     <string name="start">开始测量</string>
     <string name="stop">停止</string>
@@ -61,4 +62,19 @@
     <string name="lap_paused">已暂停</string>
     <string name="lap_timing">计时中…</string>
     <string name="lap_reset_done">已重置，请设置检测线后重新开始</string>
+
+    <!-- 马达磁力计 -->
+    <string name="mag_warning">⚠ 检测时马达必须没通电、处于静止状态！</string>
+    <string name="mag_hint">用法：先让马达远离手机，点“① 记录环境磁场”；然后把马达靠近手机背面顶部中央（磁力计位置）约 1~2 厘米，页面显示的就是马达磁场强度（µT），数值越大磁性越强。\n\n对比不同马达时：保持相同的距离和朝向；记录基准后手机不要转动或移动，否则读数会失真。</string>
+    <string name="mag_value_na">磁力强度: -- µT</string>
+    <string name="mag_value_fmt">磁力强度: %1$.1f µT</string>
+    <string name="mag_raw_na">总磁场: -- µT</string>
+    <string name="mag_raw_fmt">总磁场（环境＋马达）: %1$.1f µT</string>
+    <string name="mag_baseline_btn">① 记录环境磁场</string>
+    <string name="mag_reset_btn">清除基准</string>
+    <string name="mag_hint_status">请先点“① 记录环境磁场”（马达远离手机）</string>
+    <string name="mag_recording">正在记录环境磁场…请保持马达远离手机、手机不动</string>
+    <string name="mag_baseline_done">基准已记录（环境场 %1$.1f µT）。请保持手机不动，把马达靠近手机顶部</string>
+    <string name="mag_baseline_cleared">基准已清除，请重新记录</string>
+    <string name="mag_no_sensor">此设备不支持磁场传感器</string>
 </resources>

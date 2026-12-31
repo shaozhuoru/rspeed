@@ -8,6 +8,7 @@ import com.google.android.material.tabs.TabLayout
 import com.google.android.material.tabs.TabLayoutMediator
 import com.shaozhuoru.rspeed.car.CarFragment
 import com.shaozhuoru.rspeed.lap.LapFragment
+import com.shaozhuoru.rspeed.mag.MagnetFragment
 import com.shaozhuoru.rspeed.motor.MotorFragment
 
 class MainActivity : AppCompatActivity() {
@@ -18,11 +19,12 @@ class MainActivity : AppCompatActivity() {
 
         val pager = findViewById<ViewPager2>(R.id.pager)
         pager.adapter = object : FragmentStateAdapter(this) {
-            override fun getItemCount(): Int = 3
+            override fun getItemCount(): Int = 4
             override fun createFragment(position: Int) = when (position) {
                 0 -> MotorFragment()
                 1 -> CarFragment()
-                else -> LapFragment()
+                2 -> LapFragment()
+                else -> MagnetFragment()
             }
         }
 
@@ -32,7 +34,8 @@ class MainActivity : AppCompatActivity() {
                 when (position) {
                     0 -> R.string.tab_motor
                     1 -> R.string.tab_car
-                    else -> R.string.tab_lap
+                    2 -> R.string.tab_lap
+                    else -> R.string.tab_mag
                 }
             )
         }.attach()
