@@ -48,11 +48,19 @@ class MotorFragment : Fragment() {
     /** 最近一次收到音频数据的时间；看门狗由 UI 线程驱动，读取卡住时也能提示 */
     @Volatile private var lastDataMs = 0L
 
+    /** 当前采集方案信息：看门狗提示与梯队进度保持一致，避免刷屏盖住方案切换 */
+    @Volatile private var phaseIndex = 0
+    @Volatile private var phaseLabel = ""
+    @Volatile private var ladderDone = false
+
     private val watchdog = Handler(Looper.getMainLooper())
     private val watchdogTask = object : Runnable {
         override fun run() {
-            if (running && System.currentTimeMillis() - lastDataMs > 3500) {
-                postStatus("3 秒以上未收到音频数据：请检查系统麦克风隐私开关，或其他应用是否占用麦克风")
+            val stale = System.currentTimeMillis() - lastDataMs
+            if (running && !ladderDone && stale > 3500) {
+                val where = if (phaseIndex > 0)
+                    "方案 $phaseIndex/${strategies.size}（$phaseLabel）" else "音频采集"
+                postStatus("${where}已 ${stale / 1000} 秒无数据：请检查系统麦克风隐私开关，或其他应用是否占用麦克风")
             }
             watchdog.postDelayed(this, 3000)
         }
@@ -119,6 +127,7 @@ class MotorFragment : Fragment() {
         running = true
         smoothedRpm = Double.NaN
         lastDataMs = System.currentTimeMillis()
+        ladderDone = false
         watchdog.postDelayed(watchdogTask, 3000)
         btnStart.text = getString(R.string.stop)
         tvStatus.text = getString(R.string.motor_listening)
@@ -192,6 +201,8 @@ class MotorFragment : Fragment() {
     private fun runLoop() {
         for ((i, st) in strategies.withIndex()) {
             if (!running) return
+            phaseIndex = i + 1
+            phaseLabel = st.label
             postStatus("正在尝试音频采集方案 ${i + 1}/${strategies.size}：${st.label}")
             val rec = createRecord(st) ?: continue
             val finished = collectWith(rec, st)
@@ -200,6 +211,10 @@ class MotorFragment : Fragment() {
             Log.i(TAG, "audio strategy ${st.label} finished, finished=$finished, running=$running")
             if (finished || !running) return
         }
+        // 全部方案失败：停止看门狗刷屏，恢复按钮，保留最终排查提示
+        ladderDone = true
+        running = false
+        spectrumView.post { btnStart.text = getString(R.string.start) }
         postStatus("已尝试 ${strategies.size} 种音频采集方案均收不到数据。请在系统设置中确认本应用的麦克风权限与隐私开关（Android 12+：设置→隐私→麦克风访问），并用其他录音应用对比测试")
     }
 
