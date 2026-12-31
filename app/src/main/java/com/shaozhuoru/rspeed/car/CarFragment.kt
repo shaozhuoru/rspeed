@@ -135,7 +135,8 @@ class CarFragment : Fragment() {
     }
 
     override fun onPause() {
-        cameraProvider?.unbind(viewLifecycleOwner)
+        // camera-core 1.3.x 无 unbind(LifecycleOwner)，解绑具体 UseCase
+        analysis?.let { cameraProvider?.unbind(it) }
         super.onPause()
     }
 
