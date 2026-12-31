@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -25,8 +26,11 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * 通过麦克风采集马达声音，FFT 识别基频，换算转速：
+ * 通过麦克风采集马达转动声音，FFT 识别基频，换算转速：
  *   RPM = 60 × f0 / N   （N = 每转声音脉冲数，可在界面设置）
+ *
+ * 采集线程带看门狗与输入电平显示：若麦克风无数据（被系统隐私开关拦截、
+ * 被其他应用占用、设备不支持所选采样率等），界面会直接给出提示。
  */
 class MotorFragment : Fragment() {
 
@@ -101,7 +105,15 @@ class MotorFragment : Fragment() {
         smoothedRpm = Double.NaN
         btnStart.text = getString(R.string.stop)
         tvStatus.text = getString(R.string.motor_listening)
-        val t = Thread({ runLoop() }, "motor-audio")
+        val t = Thread({
+            try {
+                runLoop()
+            } catch (e: Throwable) {
+                // 兜底：任何异常都显示在状态栏，而不是让线程静默死掉
+                Log.e(TAG, "audio loop crashed", e)
+                postStatus("采集异常：${e.javaClass.simpleName} ${e.message ?: ""}")
+            }
+        }, "motor-audio")
         worker = t
         t.start()
     }
@@ -114,31 +126,39 @@ class MotorFragment : Fragment() {
         tvStatus.text = ""
     }
 
+    /** 依次尝试的采样率：部分老设备/定制系统不支持 16 kHz */
+    private val rateCandidates = intArrayOf(16000, 48000, 44100, 8000)
+
     private fun runLoop() {
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) {
-            postStatus("此设备不支持音频采集")
-            return
-        }
-        val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf * 2, FFT_SIZE * 2)
+        var rec: AudioRecord? = null
+        var rate = 0
+        for (r in rateCandidates) {
+            val minBuf = AudioRecord.getMinBufferSize(
+                r, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
             )
-        } catch (e: Exception) {
-            postStatus("AudioRecord 创建失败: ${e.message}")
+            if (minBuf <= 0) continue
+            val a = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC, r,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuf * 2, FFT_SIZE * 2)
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioRecord($r) create failed", e)
+                null
+            }
+            if (a != null && a.state == AudioRecord.STATE_INITIALIZED) {
+                rec = a
+                rate = r
+                break
+            }
+            a?.release()
+        }
+        if (rec == null) {
+            postStatus("此设备不支持音频采集（所有采样率初始化失败）")
             return
         }
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
-            postStatus("AudioRecord 初始化失败")
-            return
-        }
+        Log.i(TAG, "audio started: rate=$rate")
 
         val samples = ShortArray(FFT_SIZE)
         val re = DoubleArray(FFT_SIZE)
@@ -147,29 +167,60 @@ class MotorFragment : Fragment() {
             0.5 - 0.5 * cos(2.0 * Math.PI * it / (FFT_SIZE - 1))
         }
 
+        var lastDataMs = System.currentTimeMillis()
+        var noDataWarned = false
+
         try {
             rec.startRecording()
             while (running) {
                 var read = 0
-                var readError = false
+                var readError = 0
                 while (read < FFT_SIZE && running) {
-                    val n = rec.read(samples, read, FFT_SIZE - read)
-                    if (n < 0) {
-                        readError = true
+                    // 非阻塞读取：避免 read() 无限期卡死导致界面无任何反应
+                    val n = rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
+                    if (n > 0) {
+                        read += n
+                        lastDataMs = System.currentTimeMillis()
+                        noDataWarned = false
+                    } else if (n < 0) {
+                        readError = n
                         break
+                    } else {
+                        // 暂无数据：稍等再试；超过 3 秒给出提示
+                        if (!noDataWarned && System.currentTimeMillis() - lastDataMs > 3000) {
+                            noDataWarned = true
+                            Log.w(TAG, "no audio data for 3s")
+                            postStatus("3 秒未收到音频数据：请检查系统麦克风隐私开关，或其他应用是否占用麦克风")
+                        }
+                        try {
+                            Thread.sleep(10)
+                        } catch (_: InterruptedException) {
+                        }
                     }
-                    read += n
                 }
-                if (readError) {
-                    postStatus("音频读取失败")
+                if (readError < 0) {
+                    Log.w(TAG, "audio read error: $readError")
+                    postStatus("音频读取失败（错误码 $readError），已停止")
                     break
                 }
                 if (!running || read < FFT_SIZE) break
 
+                // 输入电平（RMS，满幅 32768）
+                var sumSq = 0.0
                 for (i in 0 until FFT_SIZE) {
-                    re[i] = samples[i].toDouble() * window[i]
+                    val v = samples[i].toDouble()
+                    sumSq += v * v
+                    re[i] = v * window[i]
                     im[i] = 0.0
                 }
+                val rms = sqrt(sumSq / FFT_SIZE)
+                val level = when {
+                    rms < 30.0 -> "无"
+                    rms < 500.0 -> "低"
+                    rms < 5000.0 -> "中"
+                    else -> "高"
+                }
+
                 Fft.transform(re, im)
 
                 val half = FFT_SIZE / 2
@@ -178,7 +229,8 @@ class MotorFragment : Fragment() {
                     mags[i] = sqrt(re[i] * re[i] + im[i] * im[i])
                 }
 
-                val freq = estimateFundamental(mags)
+                // 静音门限：纯噪声/底噪不参与基频估计，避免显示乱跳的 RPM
+                val freq = if (rms < 30.0) null else estimateFundamental(mags, rate)
                 val rpm = if (freq != null && freq > 0) 60.0 * freq / pulsesPerRev else null
                 val displayRpm = rpm?.let { r ->
                     if (!smoothEnabled) {
@@ -193,11 +245,13 @@ class MotorFragment : Fragment() {
 
                 val f = freq
                 val d = displayRpm
+                val rateHz = rate
                 spectrumView.post {
                     spectrumView.magnitudes = mags
-                    spectrumView.sampleRate = SAMPLE_RATE
+                    spectrumView.sampleRate = rateHz
                     spectrumView.peakFreqHz = f ?: 0.0
                     spectrumView.invalidate()
+                    tvStatus.text = "正在测量… 输入电平：$level"
                     tvFreq.text = if (f != null)
                         getString(R.string.motor_freq_fmt, f) else getString(R.string.motor_freq_na)
                     tvRpm.text = if (d != null)
@@ -207,6 +261,7 @@ class MotorFragment : Fragment() {
         } finally {
             runCatching { rec.stop() }
             rec.release()
+            Log.i(TAG, "audio loop exited, running=$running")
         }
     }
 
@@ -219,8 +274,8 @@ class MotorFragment : Fragment() {
      * 用谐波加权和选出真正的基频（避免把谐波当成基频）。
      * 返回基频 Hz，找不到返回 null。
      */
-    private fun estimateFundamental(mags: DoubleArray): Double? {
-        val binHz = SAMPLE_RATE.toDouble() / FFT_SIZE
+    private fun estimateFundamental(mags: DoubleArray, sampleRate: Int): Double? {
+        val binHz = sampleRate.toDouble() / FFT_SIZE
         val minBin = max(1, (MIN_FREQ_HZ / binHz).toInt())
         val maxBin = min(mags.size - 2, (MAX_FREQ_HZ / binHz).toInt())
         if (maxBin <= minBin) return null
@@ -277,7 +332,7 @@ class MotorFragment : Fragment() {
     }
 
     companion object {
-        const val SAMPLE_RATE = 16000
+        private const val TAG = "MotorAudio"
         const val FFT_SIZE = 4096
         const val MIN_FREQ_HZ = 80.0
         const val MAX_FREQ_HZ = 6000.0
