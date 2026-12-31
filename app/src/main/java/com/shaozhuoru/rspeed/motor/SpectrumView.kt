@@ -53,12 +53,12 @@ class SpectrumView @JvmOverloads constructor(
         var max = 1e-9
         for (b in 1..maxBin) if (mags[b] > max) max = mags[b]
 
-        val step = maxOf(1, maxBin / max(1, w.toInt()))
+        val step = maxOf(1, maxBin / maxOf(1, w.toInt()))
         var x = 0
         var b = 1
         while (b <= maxBin) {
             val v = (mags[b] / max).coerceIn(0.0, 1.0)
-            val barH = h * sqrt(v)
+            val barH = h * sqrt(v).toFloat()
             canvas.drawRect(x.toFloat(), h - barH, (x + step).toFloat(), h, barPaint)
             x += step
             b += step

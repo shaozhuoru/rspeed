@@ -28,6 +28,7 @@ import org.opencv.core.Rect
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.nio.ByteBuffer
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.hypot
 import kotlin.math.max
@@ -45,7 +46,7 @@ class CarFragment : Fragment() {
     private lateinit var tvStatus: TextView
     private lateinit var tvSpeed: TextView
 
-    private val executor by lazy { Executors.newSingleThreadExecutor() }
+    private var executor: ExecutorService? = null
 
     // ---- 校准 ----
     @Volatile private var scalePxPerM = 0.0
@@ -105,6 +106,7 @@ class CarFragment : Fragment() {
             Toast.makeText(requireContext(), R.string.opencv_fail, Toast.LENGTH_LONG).show()
         }
 
+        executor = Executors.newSingleThreadExecutor()
         if (hasCameraPermission()) startCamera() else camPermission.launch(Manifest.permission.CAMERA)
     }
 
@@ -120,12 +122,13 @@ class CarFragment : Fragment() {
             } catch (e: Exception) {
                 return@addListener
             }
+            val ex = executor ?: return@addListener
             val analysis = ImageAnalysis.Builder()
                 .setTargetResolution(android.util.Size(1280, 720))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
-            analysis.setAnalyzer(executor, ::analyze)
+            analysis.setAnalyzer(ex, ::analyze)
             provider.unbindAll()
             provider.bindToLifecycle(viewLifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
         }, ContextCompat.getMainExecutor(requireContext()))
@@ -365,7 +368,8 @@ class CarFragment : Fragment() {
 
     override fun onDestroyView() {
         pendingStop = true
-        if (::executor.isInitialized) executor.shutdownNow()
+        executor?.shutdownNow()
+        executor = null
         super.onDestroyView()
     }
 }
