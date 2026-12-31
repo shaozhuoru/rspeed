@@ -330,7 +330,7 @@ class LapFragment : Fragment() {
             Imgproc.morphologyEx(diff, diff, Imgproc.MORPH_OPEN, kernel!!)
             Core.bitwise_and(diff, diff, mask)
 
-            if (Imgproc.countNonZero(diff) >= MIN_POINTS) {
+            if (Core.countNonZero(diff) >= MIN_POINTS) {
                 val m = Imgproc.moments(diff)
                 val m00 = m.get_m00()
                 if (m00 > 1e-6) {
@@ -440,7 +440,7 @@ class LapFragment : Fragment() {
         surfaceView.post {
             if (fin) return@post
             if (cur == 0) {
-                tvLive.text = getString(R.string/lap_waiting)
+                tvLive.text = getString(R.string.lap_waiting)
                 tvTotal.text = getString(R.string.lap_total_zero)
             } else {
                 tvLive.text = getString(R.string.lap_current_fmt, cur, formatMs(lap))
