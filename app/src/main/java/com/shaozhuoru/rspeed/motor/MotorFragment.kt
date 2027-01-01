@@ -22,8 +22,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.shaozhuoru.rspeed.R
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -45,26 +43,48 @@ class MotorFragment : Fragment() {
     private lateinit var btnStart: Button
 
     @Volatile private var running = false
-    private var worker: Thread? = null
 
-    /** 最近一次收到音频数据的时间；看门狗由 UI 线程驱动，读取卡住时也能提示 */
+    /** 最近一次收到音频数据的时间 */
     @Volatile private var lastDataMs = 0L
 
-    /** 当前采集方案信息：看门狗提示与梯队进度保持一致，避免刷屏盖住方案切换 */
+    /** 当前采集方案编号（1 起）；看门狗提示与梯队进度保持一致 */
     @Volatile private var phaseIndex = 0
     @Volatile private var phaseLabel = ""
     @Volatile private var ladderDone = false
+    /** 梯队总数：自动模式为方案数，手动模式为 1 */
+    private var ladderTotal = 0
+
+    /** 手动选择的方案位置（0 = 自动逐一尝试；1..8 = 指定方案） */
+    private var manualIndex = 0
+
+    // ---- 当前尝试的状态：梯队推进全部由主线程看门狗驱动，探测线程只写不决策 ----
+    @Volatile private var gotData = false
+    @Volatile private var activeFlag = false
+    @Volatile private var stage = ""
+    @Volatile private var recRef: AudioRecord? = null
+    private var attemptThread: Thread? = null
+    private var attemptStartMs = 0L
 
     private val watchdog = Handler(Looper.getMainLooper())
     private val watchdogTask = object : Runnable {
         override fun run() {
-            val stale = System.currentTimeMillis() - lastDataMs
-            if (running && !ladderDone && stale > 3500) {
-                val where = if (phaseIndex > 0)
-                    "方案 $phaseIndex/${strategies.size}（$phaseLabel）" else "音频采集"
-                postStatus("${where}已 ${stale / 1000} 秒无数据【$BUILD_TAG】：请在手机管家/安全中心的隐私防护中为本应用放行麦克风（系统录音机正常则硬件无恙）")
+            try {
+                if (running && !ladderDone && !gotData) {
+                    val elapsed = System.currentTimeMillis() - attemptStartMs
+                    val dead = attemptThread?.let { !it.isAlive } ?: false
+                    if (dead || elapsed > PROBE_TIMEOUT_MS) {
+                        // 探测线程已结束或超时：放弃当前方案，推进梯队（主线程驱动，绝不阻塞）
+                        abandonCurrentAttempt()
+                    } else {
+                        val staleSec = (System.currentTimeMillis() - lastDataMs) / 1000
+                        postStatus("方案 $phaseIndex/$ladderTotal（$phaseLabel）$stage，已 $staleSec 秒【$BUILD_TAG】")
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "watchdog error", e)
+            } finally {
+                watchdog.postDelayed(this, 1000)
             }
-            watchdog.postDelayed(this, 3000)
         }
     }
 
@@ -109,6 +129,22 @@ class MotorFragment : Fragment() {
             smoothedRpm = Double.NaN
         }
 
+        // 采集方案选择：0 = 自动逐一尝试；1..8 = 手动指定单个方案
+        val stratSpinner = view.findViewById<Spinner>(R.id.spinnerStrategy)
+        stratSpinner.adapter = ArrayAdapter(
+            requireContext(),
+            android.R.layout.simple_spinner_dropdown_item,
+            listOf(getString(R.string.motor_strategy_auto)) +
+                strategies.mapIndexed { i, s -> "方案${i + 1}：${s.label}" }
+        )
+        stratSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, v: View?, position: Int, id: Long) {
+                manualIndex = position
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
         btnStart.setOnClickListener {
             if (running) {
                 stopListening()
@@ -128,29 +164,20 @@ class MotorFragment : Fragment() {
         if (running) return
         running = true
         smoothedRpm = Double.NaN
-        lastDataMs = System.currentTimeMillis()
         ladderDone = false
-        watchdog.postDelayed(watchdogTask, 3000)
+        ladderTotal = if (manualIndex > 0) 1 else strategies.size
         btnStart.text = getString(R.string.stop)
         tvStatus.text = getString(R.string.motor_listening)
-        val t = Thread({
-            try {
-                runLoop()
-            } catch (e: Throwable) {
-                // 兜底：任何异常都显示在状态栏，而不是让线程静默死掉
-                Log.e(TAG, "audio loop crashed", e)
-                postStatus("采集异常：${e.javaClass.simpleName} ${e.message ?: ""}")
-            }
-        }, "motor-audio")
-        worker = t
-        t.start()
+        startAttempt(if (manualIndex > 0) manualIndex - 1 else 0)
+        watchdog.removeCallbacks(watchdogTask)
+        watchdog.postDelayed(watchdogTask, 1000)
     }
 
     private fun stopListening() {
         running = false
+        activeFlag = false
         watchdog.removeCallbacks(watchdogTask)
-        worker?.let { runCatching { it.join(1500) } }
-        worker = null
+        spawnCleaner()
         btnStart.text = getString(R.string.start)
         tvStatus.text = ""
     }
@@ -201,94 +228,82 @@ class MotorFragment : Fragment() {
     }
 
     /**
-     * 监督循环：只盯时钟，绝不直接调用任何可能阻塞的 API。
-     * 某些 ROM 上 AudioRecord 的构造 / startRecording() / read() / stop() / release()
-     * 都可能永久阻塞（无视非阻塞标志），因此这些操作全部放到独立线程执行；
-     * 监督者对每个方案最多等 [PROBE_TIMEOUT_MS] 毫秒首批数据，超时立即进入下一方案，
-     * 清理由独立线程完成——即使卡死在坏 ROM 上，梯队也必然逐一推进完 8 个方案。
+     * 启动第 idx 个方案的探测线程。梯队推进完全由主线程看门狗负责：
+     * 探测线程可能卡死在 AudioRecord 的任何调用里（某些 ROM 上构造 /
+     * startRecording / read / stop / release 都会永久阻塞），看门狗每秒检查，
+     * 超时（[PROBE_TIMEOUT_MS]）或线程意外结束即放弃当前方案并推进，
+     * 因此无论探测线程卡在哪里，梯队都必然走完。
      */
-    private fun runLoop() {
-        for ((i, st) in strategies.withIndex()) {
-            if (!running) return
-            phaseIndex = i + 1
-            phaseLabel = st.label
-            postStatus("正在尝试音频采集方案 ${i + 1}/${strategies.size}：${st.label}【$BUILD_TAG】")
-            lastDataMs = System.currentTimeMillis()
-
-            val gotData = AtomicBoolean(false)
-            val finished = AtomicBoolean(false)
-            val active = AtomicBoolean(true)
-            val recRef = AtomicReference<AudioRecord?>(null)
-
-            val attempt = Thread({
-                val rec = try {
-                    createRecord(st)
-                } catch (e: Throwable) {
-                    Log.w(TAG, "createRecord(${st.label}) threw", e)
-                    null
+    private fun startAttempt(idx: Int) {
+        val st = strategies[idx]
+        phaseIndex = idx + 1
+        phaseLabel = st.label
+        lastDataMs = System.currentTimeMillis()
+        attemptStartMs = lastDataMs
+        gotData = false
+        activeFlag = true
+        recRef = null
+        stage = "创建 AudioRecord…"
+        postStatus(
+            if (ladderTotal > 1) "正在尝试方案 ${idx + 1}/$ladderTotal：${st.label}【$BUILD_TAG】"
+            else "正在尝试方案：${st.label}【$BUILD_TAG】"
+        )
+        val t = Thread({
+            try {
+                val rec = createRecord(st)
+                if (rec == null) {
+                    stage = "AudioRecord 创建失败（该方案不可用）"
+                    return@Thread
                 }
-                if (rec != null) {
-                    recRef.set(rec)
-                    if (!running || !active.get()) {
-                        // 构造太慢，监督者已放弃本方案：孤儿清理，避免占着麦克风
-                        runCatching { rec.release() }
-                    } else {
-                        try {
-                            probeAttempt(rec, st, gotData, active)
-                        } catch (e: Throwable) {
-                            Log.w(TAG, "probe ${st.label} died", e)
-                        }
-                        // 探测自行退出（用户停止 / 读取错误 / 被拆除）：此时 rec 不卡，就地释放
-                        runCatching { rec.stop() }
-                        runCatching { rec.release() }
-                    }
+                recRef = rec
+                if (!running || !activeFlag) {
+                    // 看门狗已放弃本方案：自行释放，避免占着麦克风
+                    runCatching { rec.release() }
+                    return@Thread
                 }
-                finished.set(true)
-            }, "motor-attempt-$i")
-            attempt.isDaemon = true
-            attempt.start()
-
-            val deadline = System.currentTimeMillis() + PROBE_TIMEOUT_MS
-            while (running && !gotData.get() && !finished.get() &&
-                System.currentTimeMillis() < deadline
-            ) {
-                try { Thread.sleep(50) } catch (_: InterruptedException) {}
+                stage = "startRecording…"
+                probeAttempt(rec, st)
+                // 探测正常返回（读取错误等）：若清理线程尚未接管则就地释放
+                if (recRef === rec) {
+                    recRef = null
+                    runCatching { rec.stop() }
+                    runCatching { rec.release() }
+                }
+            } catch (e: Throwable) {
+                stage = "探测线程异常：${e.javaClass.simpleName}"
+                Log.w(TAG, "attempt ${st.label} died", e)
             }
-
-            if (gotData.get()) {
-                // 数据正常流动：等待用户停止或读取错误而结束
-                Log.i(TAG, "audio data flowing via ${st.label}")
-                while (running && attempt.isAlive) {
-                    try { attempt.join(200) } catch (_: InterruptedException) {}
-                }
-                if (attempt.isAlive) {
-                    active.set(false)
-                    spawnCleaner(recRef)
-                }
-                return
-            }
-            if (!running) {
-                if (attempt.isAlive) {
-                    active.set(false)
-                    spawnCleaner(recRef)
-                }
-                return
-            }
-            // 超时仍无数据（含构造/读取卡死）：立即尝试下一方案，清理交给独立线程
-            Log.w(TAG, "strategy ${st.label}: no data in ${PROBE_TIMEOUT_MS}ms, next")
-            active.set(false)
-            if (attempt.isAlive) spawnCleaner(recRef)
-        }
-        // 全部方案失败：停止看门狗刷屏，恢复按钮，保留最终排查提示
-        ladderDone = true
-        running = false
-        spectrumView.post { btnStart.text = getString(R.string.start) }
-        postStatus("已尝试 ${strategies.size} 种音频采集方案【$BUILD_TAG】均收不到数据。系统录音机正常说明麦克风硬件无恙，多为厂商隐私防护拦截第三方应用：请在手机管家/安全中心的隐私防护中为本应用放行麦克风")
+        }, "motor-attempt-$idx")
+        t.isDaemon = true
+        attemptThread = t
+        t.start()
     }
 
-    /** 独立清理线程：stop→短暂等待→release 释放麦克风占用；在卡死 ROM 上可能挂起，但与监督线程隔离，不影响梯队推进 */
-    private fun spawnCleaner(recRef: AtomicReference<AudioRecord?>) {
-        val rec = recRef.get() ?: return
+    /** 放弃当前方案：清理资源并推进梯队（自动模式进下一个；手动模式直接结束并提示） */
+    private fun abandonCurrentAttempt() {
+        activeFlag = false
+        spawnCleaner()
+        if (manualIndex > 0) {
+            ladderDone = true
+            running = false
+            spectrumView.post { btnStart.text = getString(R.string.start) }
+            postStatus("方案 $phaseIndex（$phaseLabel）超时：停在“${stage}”，未收到数据【$BUILD_TAG】。可在“音频采集方案”下拉框换其他方案逐个尝试")
+            return
+        }
+        if (phaseIndex < strategies.size) {
+            startAttempt(phaseIndex) // phaseIndex 为当前 1 起编号，下一个 0 起下标即 phaseIndex
+        } else {
+            ladderDone = true
+            running = false
+            spectrumView.post { btnStart.text = getString(R.string.start) }
+            postStatus("已尝试 ${strategies.size} 种音频采集方案【$BUILD_TAG】均收不到数据。系统录音机正常说明麦克风硬件无恙，多为厂商隐私防护拦截第三方应用：请在手机管家/安全中心的隐私防护中为本应用放行麦克风")
+        }
+    }
+
+    /** 清理线程：stop→短暂等待→release 释放麦克风占用；卡死 ROM 上可能挂起，但与梯队推进隔离 */
+    private fun spawnCleaner() {
+        val rec = recRef ?: return
+        recRef = null
         val c = Thread({
             runCatching { rec.stop() }
             try { Thread.sleep(200) } catch (_: InterruptedException) {}
@@ -301,13 +316,11 @@ class MotorFragment : Fragment() {
 
     /**
      * 探测线程体：用指定方案采集并做 FFT 分析。
-     * 收到首批数据即置 [gotData]；用户停止 / 读取错误 / 监督者拆除（[active] 置 false）时退出。
-     * 不在此处做超时判断（read 可能卡死导致判断执行不到），超时由监督者 runLoop 负责。
+     * 收到首批数据即置 [gotData]；用户停止 / 看门狗放弃（[activeFlag] 置 false）/
+     * 读取错误时退出。不做超时判断（read 可能卡死导致判断执行不到），
+     * 超时与方案推进由主线程看门狗负责。
      */
-    private fun probeAttempt(
-        rec: AudioRecord, st: Strategy,
-        gotData: AtomicBoolean, active: AtomicBoolean
-    ) {
+    private fun probeAttempt(rec: AudioRecord, st: Strategy) {
         val samples = ShortArray(FFT_SIZE)
         val re = DoubleArray(FFT_SIZE)
         val im = DoubleArray(FFT_SIZE)
@@ -318,23 +331,31 @@ class MotorFragment : Fragment() {
             rec.startRecording()
         } catch (e: Exception) {
             Log.w(TAG, "startRecording(${st.label}) failed", e)
+            stage = "startRecording 失败：${e.javaClass.simpleName}"
             return
         }
         Log.i(TAG, "audio started: ${st.label}")
+        stage = "已启动，等待音频数据…"
 
-        while (running && active.get()) {
+        while (running && activeFlag) {
             var read = 0
             var readError = 0
-            while (read < FFT_SIZE && running && active.get()) {
-                val n = if (st.blocking) {
-                    rec.read(samples, read, FFT_SIZE - read)
-                } else {
-                    rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
+            while (read < FFT_SIZE && running && activeFlag) {
+                val n = try {
+                    if (st.blocking) {
+                        rec.read(samples, read, FFT_SIZE - read)
+                    } else {
+                        rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
+                    }
+                } catch (e: Exception) {
+                    // 清理线程并发 release 后 read 可能抛异常：视为退出
+                    Log.w(TAG, "read(${st.label}) threw", e)
+                    -1
                 }
                 if (n > 0) {
                     read += n
                     lastDataMs = System.currentTimeMillis()
-                    gotData.set(true)
+                    gotData = true
                 } else if (n < 0) {
                     readError = n
                     break
@@ -346,13 +367,16 @@ class MotorFragment : Fragment() {
                 }
             }
             if (readError < 0) {
-                if (active.get()) {
+                if (activeFlag && running) {
                     Log.w(TAG, "audio read error: $readError")
-                    postStatus("音频读取失败（错误码 $readError），已停止")
+                    postStatus("音频读取失败（错误码 $readError），已停止【$BUILD_TAG】")
+                    running = false
+                    ladderDone = true
+                    spectrumView.post { btnStart.text = getString(R.string.start) }
                 }
                 return
             }
-            if (!running || !active.get()) return
+            if (!running || !activeFlag) return
             if (read < FFT_SIZE) continue
 
                 // 输入电平（RMS，满幅 32768）
@@ -487,6 +511,6 @@ class MotorFragment : Fragment() {
         const val PROBE_TIMEOUT_MS = 5000L
 
         /** 构建标识：状态栏提示中携带，便于确认手机上安装的是哪个版本 */
-        const val BUILD_TAG = "0101b"
+        const val BUILD_TAG = "0102a"
     }
 }

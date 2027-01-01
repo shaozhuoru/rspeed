@@ -22,6 +22,8 @@
     <string name="motor_rpm_na">转速: -- RPM</string>
     <string name="motor_rpm_fmt">转速: %1$.0f RPM</string>
     <string name="motor_listening">正在测量…请让马达靠近手机麦克风</string>
+    <string name="motor_strategy_label">音频采集方案</string>
+    <string name="motor_strategy_auto">自动：逐一尝试 8 种方案</string>
     <string name="motor_pulses_label">每转脉冲数 N（RPM = 60 × 主频 ÷ N）</string>
     <string name="motor_smooth">平滑显示</string>
 
