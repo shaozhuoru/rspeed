@@ -22,6 +22,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.shaozhuoru.rspeed.R
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -198,18 +199,70 @@ class MotorFragment : Fragment() {
         return a
     }
 
+    /**
+     * 监督循环：每个方案在独立探测线程中运行，最多等 [PROBE_TIMEOUT_MS] 毫秒首批数据。
+     * 某些 ROM 上 read()/startRecording() 会无视非阻塞标志永久阻塞，采集线程内部的
+     * 超时判断根本没机会执行——所以超时必须由监督者从外部控制：超时即强制拆掉该方案
+     * （stop+release 释放麦克风占用，避免卡死的会话挡住后续方案），再进入下一方案。
+     */
     private fun runLoop() {
         for ((i, st) in strategies.withIndex()) {
             if (!running) return
             phaseIndex = i + 1
             phaseLabel = st.label
             postStatus("正在尝试音频采集方案 ${i + 1}/${strategies.size}：${st.label}")
+            lastDataMs = System.currentTimeMillis()
+
             val rec = createRecord(st) ?: continue
-            val finished = collectWith(rec, st)
-            runCatching { rec.stop() }
-            rec.release()
-            Log.i(TAG, "audio strategy ${st.label} finished, finished=$finished, running=$running")
-            if (finished || !running) return
+            val gotData = AtomicBoolean(false)
+            val finished = AtomicBoolean(false)
+            val active = AtomicBoolean(true)
+
+            val probe = Thread({
+                try {
+                    probeAttempt(rec, st, gotData, active)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "probe ${st.label} died", e)
+                } finally {
+                    finished.set(true)
+                }
+            }, "motor-probe")
+            probe.isDaemon = true
+            probe.start()
+
+            val deadline = System.currentTimeMillis() + PROBE_TIMEOUT_MS
+            while (running && !gotData.get() && !finished.get() &&
+                System.currentTimeMillis() < deadline
+            ) {
+                try { Thread.sleep(50) } catch (_: InterruptedException) {}
+            }
+
+            if (!running) {
+                teardown(rec, active)
+                return
+            }
+            if (finished.get() && !gotData.get()) {
+                // 方案立即失败（startRecording 异常等）：换下一方案
+                teardown(rec, active)
+                Log.i(TAG, "strategy ${st.label} failed early, next")
+                continue
+            }
+            if (finished.get()) {
+                teardown(rec, active)
+                return
+            }
+            if (!gotData.get()) {
+                // 超时仍无数据：该方案卡死（read/startRecording 被阻塞），强制拆掉换下一个
+                Log.w(TAG, "strategy ${st.label} stuck; tearing down")
+                teardown(rec, active, stuck = true)
+                continue
+            }
+
+            // 数据正常流动：等待用户停止或读取错误而结束
+            Log.i(TAG, "audio data flowing via ${st.label}")
+            while (probe.isAlive && running) probe.join(200)
+            teardown(rec, active)
+            return
         }
         // 全部方案失败：停止看门狗刷屏，恢复按钮，保留最终排查提示
         ladderDone = true
@@ -218,12 +271,25 @@ class MotorFragment : Fragment() {
         postStatus("已尝试 ${strategies.size} 种音频采集方案均收不到数据。请在系统设置中确认本应用的麦克风权限与隐私开关（Android 12+：设置→隐私→麦克风访问），并用其他录音应用对比测试")
     }
 
+    /** 拆掉一个方案：先标记 inactive 让探测线程停止 UI 更新，再 stop+release 释放麦克风；卡死方案在 stop 后多等一会再 release */
+    private fun teardown(rec: AudioRecord?, active: AtomicBoolean, stuck: Boolean = false) {
+        active.set(false)
+        runCatching { rec?.stop() }
+        if (stuck) {
+            try { Thread.sleep(150) } catch (_: InterruptedException) {}
+        }
+        runCatching { rec?.release() }
+    }
+
     /**
-     * 用指定方案采集并做 FFT 分析。
-     * 返回 true：正常结束（用户停止或读取错误）；
-     * 返回 false：该方案超时收不到任何数据，应放弃并尝试下一方案。
+     * 探测线程体：用指定方案采集并做 FFT 分析。
+     * 收到首批数据即置 [gotData]；用户停止 / 读取错误 / 监督者拆除（[active] 置 false）时退出。
+     * 不在此处做超时判断（read 可能卡死导致判断执行不到），超时由监督者 runLoop 负责。
      */
-    private fun collectWith(rec: AudioRecord, st: Strategy): Boolean {
+    private fun probeAttempt(
+        rec: AudioRecord, st: Strategy,
+        gotData: AtomicBoolean, active: AtomicBoolean
+    ) {
         val samples = ShortArray(FFT_SIZE)
         val re = DoubleArray(FFT_SIZE)
         val im = DoubleArray(FFT_SIZE)
@@ -234,40 +300,27 @@ class MotorFragment : Fragment() {
             rec.startRecording()
         } catch (e: Exception) {
             Log.w(TAG, "startRecording(${st.label}) failed", e)
-            return false
+            return
         }
         Log.i(TAG, "audio started: ${st.label}")
 
-        var gotData = false
-        val t0 = System.currentTimeMillis()
-        while (running) {
+        while (running && active.get()) {
             var read = 0
             var readError = 0
-            while (read < FFT_SIZE && running) {
+            while (read < FFT_SIZE && running && active.get()) {
                 val n = if (st.blocking) {
                     rec.read(samples, read, FFT_SIZE - read)
                 } else {
-                    // 非阻塞读取：避免 read() 无限期卡死
                     rec.read(samples, read, FFT_SIZE - read, AudioRecord.READ_NON_BLOCKING)
                 }
                 if (n > 0) {
                     read += n
                     lastDataMs = System.currentTimeMillis()
-                    if (!gotData) {
-                        gotData = true
-                        Log.i(TAG, "audio data flowing via ${st.label}")
-                    }
+                    gotData.set(true)
                 } else if (n < 0) {
                     readError = n
                     break
                 } else {
-                    // 非阻塞方案迟迟无数据 → 放弃该方案，梯队继续下一个
-                    if (!st.blocking && !gotData &&
-                        System.currentTimeMillis() - t0 > NO_DATA_TIMEOUT_MS
-                    ) {
-                        Log.w(TAG, "no data via ${st.label} in ${NO_DATA_TIMEOUT_MS}ms")
-                        return false
-                    }
                     try {
                         Thread.sleep(10)
                     } catch (_: InterruptedException) {
@@ -275,11 +328,13 @@ class MotorFragment : Fragment() {
                 }
             }
             if (readError < 0) {
-                Log.w(TAG, "audio read error: $readError")
-                postStatus("音频读取失败（错误码 $readError），已停止")
-                return true
+                if (active.get()) {
+                    Log.w(TAG, "audio read error: $readError")
+                    postStatus("音频读取失败（错误码 $readError），已停止")
+                }
+                return
             }
-            if (!running) return true
+            if (!running || !active.get()) return
             if (read < FFT_SIZE) continue
 
                 // 输入电平（RMS，满幅 32768）
@@ -336,8 +391,7 @@ class MotorFragment : Fragment() {
                         getString(R.string.motor_rpm_fmt, d) else getString(R.string.motor_rpm_na)
                 }
             }
-        Log.i(TAG, "audio loop exited: ${st.label}, running=$running")
-        return true
+        Log.i(TAG, "probe exited: ${st.label}, running=$running")
     }
 
     private fun postStatus(s: String) {
@@ -411,6 +465,7 @@ class MotorFragment : Fragment() {
         const val FFT_SIZE = 4096
         const val MIN_FREQ_HZ = 80.0
         const val MAX_FREQ_HZ = 6000.0
-        const val NO_DATA_TIMEOUT_MS = 3000L
+        /** 每个方案等待首批数据的上限；超时即由监督者强制拆掉并尝试下一方案 */
+        const val PROBE_TIMEOUT_MS = 5000L
     }
 }
